@@ -4,12 +4,42 @@ import hashlib
 import json
 import re
 import shlex
+from collections import deque
+from dataclasses import dataclass, field
 from decimal import Decimal
+from typing import NamedTuple
 
 from ctxroute.config import ProgressConfig
 from ctxroute.domain import Action, Observation
+from ctxroute.orchestrator.source_search import source_search
 from ctxroute.orchestrator.verification import CheckEvidence, observe_check
 from ctxroute.router.rules import classify
+
+
+class Signature(NamedTuple):
+    command: str
+    output_sha256: str
+    exit_code: int
+    patch_sha256: str
+
+
+class SearchResult(NamedTuple):
+    step: int
+    output: str
+    exit_code: int
+    executions: int
+
+
+@dataclass
+class Edit:
+    step: int = field(compare=False)
+    before_sha256: str
+    result: Signature
+    checks: list[Signature] = field(default_factory=list[Signature])
+
+    @property
+    def failed(self) -> bool:
+        return self.result.exit_code != 0 or any(check.exit_code for check in self.checks)
 
 
 class ProgressTracker:
@@ -18,7 +48,12 @@ class ProgressTracker:
         self.patch = ""
         self.last_command = ""
         self.last_command_step = 0
-        self.last_signature: tuple[str, str, int, str] | None = None
+        self.last_signature: Signature | None = None
+        self._searches: dict[str, SearchResult] = {}
+        self.search_key = ""
+        self.duplicate_search: SearchResult | None = None
+        self._edits: deque[Edit] = deque(maxlen=4)
+        self.cycle_steps: tuple[int, ...] = ()
         self.unchanged_repeats = 0
         self.blocked_repeats = 0
         self.executed_commands = 0
@@ -37,9 +72,38 @@ class ProgressTracker:
         self.diagnostic_step: int | None = None
         self.edit_checkpoint_step: int | None = None
         self.no_edit_commands = 0
+        self.output_baseline_step: int | None = None
+
+    def confirm_output_baseline(self, step: int) -> None:
+        """A completed negative assertion is a diagnostic, unlike setup failure."""
+        self.output_baseline_step = self.diagnostic_step = step
+        self._check_first_edit(step)
+
+    def _check_first_edit(self, step: int) -> None:
+        if (
+            not self.config.first_edit_checkpoint
+            or self.first_edit_step is not None
+            or self.patch.strip()
+            or (self.config.task_output_verification and self.output_baseline_step is None)
+        ):
+            return
+        if self.edit_checkpoint_step is not None:
+            self.no_edit_commands += 1
+        elif (
+            self.executed_commands >= self.config.edit_prompt_after
+            and self.source_read_step is not None
+            and self.diagnostic_step is not None
+        ):
+            self.edit_checkpoint_step = step
 
     def observe(
-        self, command: str, observation: Observation, patch: str, *, step: int | None = None
+        self,
+        command: str,
+        observation: Observation,
+        patch: str,
+        *,
+        step: int | None = None,
+        automatic: bool = False,
     ) -> None:
         self.executed_commands += 1
         number = self.executed_commands if step is None else step
@@ -47,15 +111,6 @@ class ProgressTracker:
         if changed and patch.strip() and self.first_edit_step is None:
             self.first_edit_step = number
         self._observe_edit_evidence(command, observation, number)
-        if self.config.first_edit_checkpoint and self.first_edit_step is None and not patch.strip():
-            if self.edit_checkpoint_step is not None:
-                self.no_edit_commands += 1
-            elif (
-                self.executed_commands >= self.config.edit_prompt_after
-                and self.source_read_step is not None
-                and self.diagnostic_step is not None
-            ):
-                self.edit_checkpoint_step = number
         if changed:
             self.verification, self.verified_patch = "not_run", ""
             self.test_command, self.test_step = "", 0
@@ -105,18 +160,66 @@ class ProgressTracker:
                 # In particular, a successful wrapper must not promote it to test success.
                 self.verification, self.verified_patch = "not_run", ""
                 self.test_command, self.test_step = "", 0
-        signature = (
+        signature = Signature(
             command,
             hashlib.sha256(observation.output.encode()).hexdigest(),
             observation.exit_code,
             hashlib.sha256(patch.encode()).hexdigest(),
         )
+        self.duplicate_search = None
+        self.search_key = ""
+        query = source_search(command) if not automatic and not changed else None
+        if (
+            query is None
+            or observation.timed_out
+            or observation.output_limited
+            or (
+                observation.exit_code != 0
+                and not (query.kind == "grep" and observation.exit_code == 1)
+            )
+        ):
+            # Unknown commands can change ignored inputs even with an unchanged diff.
+            self._searches.clear()
+        else:
+            self.search_key = query.key
+            prior = self._searches.get(query.key)
+            same = (
+                prior
+                and prior.output == signature.output_sha256
+                and prior.exit_code == observation.exit_code
+            )
+            count = prior.executions + 1 if prior and same else 1
+            self._searches[query.key] = SearchResult(
+                number, signature.output_sha256, observation.exit_code, count
+            )
         self.unchanged_repeats = (
             self.unchanged_repeats + 1 if signature == self.last_signature else 1
         )
+        if self.config.detect_edit_cycles:
+            self._observe_cycle(number, signature, changed, automatic)
         self.last_signature, self.last_command, self.patch = signature, command, patch
+        self._check_first_edit(number)
         self.last_command_step = number
         self.blocked_repeats = 0
+
+    def _observe_cycle(
+        self, step: int, signature: Signature, changed: bool, automatic: bool
+    ) -> None:
+        """Match two A/B edit pairs, including their starting diffs and automatic tests."""
+        self.cycle_steps = ()
+        if automatic and not changed and self._edits:
+            self._edits[-1].checks.append(signature)
+        elif changed and not automatic:
+            before = hashlib.sha256(self.patch.encode()).hexdigest()
+            self._edits.append(Edit(step, before, signature))
+        else:
+            # An intervening diagnostic or a check that changes files breaks the sequence.
+            self._edits.clear()
+        if len(self._edits) < 4:
+            return
+        a, b, c, d = self._edits
+        if a == c and b == d and a.result.command != b.result.command and (a.failed or b.failed):
+            self.cycle_steps = tuple(edit.step for edit in self._edits)
 
     @staticmethod
     def reported_child_exit(command: str, observation: Observation) -> int | None:
@@ -186,7 +289,24 @@ class ProgressTracker:
             "checkpoint_exhausted": self.edit_checkpoint_exhausted,
         }
 
-    def blocks(self, action: Action) -> bool:
+    def blocks(self, action: Action, *, automatic: bool = False) -> bool:
+        self.duplicate_search = None
+        if (
+            self.cycle_steps
+            and action.kind == "bash"
+            and action.command == self._edits[-2].result.command
+        ):
+            self.blocked_repeats += 1
+            return True
+        if action.kind == "bash" and not automatic and self._searches:
+            query = source_search(action.command)
+            if query and (prior := self._searches.get(query.key)):
+                # Keep the existing allowance for re-reading a source range.
+                if query.kind != "view" or prior.executions >= self.config.repeat_block_after:
+                    self.search_key = query.key
+                    self.duplicate_search = prior
+                    self.blocked_repeats += 1
+                    return True
         if (
             action.kind == "bash"
             and action.command == self.last_command
@@ -199,9 +319,34 @@ class ProgressTracker:
 
     def repeat_feedback(self) -> str:
         """Describe observed repetition, without changing detection or counting an edit."""
+        if self.duplicate_search:
+            prior = self.duplicate_search
+            remaining = max(0, self.config.max_blocked_repeats - self.blocked_repeats)
+            observed = (
+                "empty output"
+                if prior.output == hashlib.sha256(b"").hexdigest()
+                else "a recorded result"
+            )
+            return (
+                f"Same source search as step {prior.step} (exit {prior.exit_code}, {observed}). "
+                "NOT executed. Reuse that observation. Change the search term or source path, "
+                "or inspect a relevant definition. Comments and formatting add no evidence. "
+                f"Blocked repeats left: {remaining}. "
+            )
+        if self.cycle_steps:
+            feedback = (
+                f"Steps {self.cycle_steps} alternated the same edits twice with identical "
+                "outputs, exit codes and before/after diffs. An edit or a check failed. "
+                "Repeating the first command will be rejected. Inspect the failed assumption "
+                "with a focused source read or try a different justified correction. "
+            )
+            if self.blocked_repeats:
+                remaining = max(0, self.config.max_blocked_repeats - self.blocked_repeats)
+                feedback += f"Proposal NOT executed. Blocked repeats left: {remaining}. "
+            return feedback
         if not self.blocked_repeats and self.unchanged_repeats < self.config.repeat_warn_after:
             return ""
-        exit_code = self.last_signature[2] if self.last_signature is not None else "unknown"
+        exit_code = self.last_signature.exit_code if self.last_signature is not None else "unknown"
         feedback = (
             f"The last command has the same output, exit code and diff across "
             f"{self.unchanged_repeats} completed executions; it last executed at step "
@@ -328,6 +473,8 @@ class ProgressTracker:
         if unexecuted is not None:
             priority, next_action = unexecuted.unexecuted_guidance()
         repeat_feedback = self.repeat_feedback()
+        if self.cycle_steps:
+            priority, next_action = "break_edit_cycle", ""
         if repeat_feedback:
             next_action = repeat_feedback + next_action
         advice = "Investigate, edit the repository, run a focused check, then submit the patch."
@@ -372,6 +519,8 @@ class ProgressTracker:
                 local_test_step=self.test_step,
                 test_coverage="not_established_by_exit_code",
             )
+        if self.cycle_steps:
+            status["edit_cycle_steps"] = json.dumps(self.cycle_steps)
         if self.reported_check_exit is not None:
             status.update(
                 reported_child_exit_code=self.reported_check_exit,

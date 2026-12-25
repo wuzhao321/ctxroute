@@ -54,6 +54,10 @@ traces.jsonl
 requests.jsonl
 lifecycle.jsonl
 predictions.jsonl
+runs.jsonl
+run.jsonl
+model_requests.jsonl
+*.log
 grade.json
 official-grade.json
 

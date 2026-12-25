@@ -33,6 +33,8 @@ tests/ 覆盖成本计算与阶段分配、配置与数据边界、上下文和�
 | 压缩观测、快照校验与离线回放输入 | `test_compression_audit.py`、`test_compression_replay.py` |
 | 检查退出码归因、diff 绑定、失败保留及目标和回归范围 | `test_verification.py`、`test_repair_evidence.py`、`test_repair_policy.py`、`test_target_action.py` |
 | 可选编辑检查点、源码决策、动作历史及信息组织 | `test_first_edit.py`、`test_post_edit.py`、`test_source_decision.py`、`test_action_context.py`、`test_efficiency.py` |
+| 公开输出断言、目标语义、字段复用、执行前检查及检索控制 | `test_output_contract.py`、`test_output_evidence.py`、`test_output_semantics.py`、`test_output_validation.py`、`test_probe_preflight.py`、`test_source_search.py` |
+| 编辑循环、公开输出流程及离线回放 | `test_edit_cycles.py`、`test_public_output_pipeline.py`、`test_replay_validation.py` |
 | 重复动作指引与可选动作恢复 | `test_repeat_guidance.py`、`test_failure_recovery.py` |
 
 模型传输测试使用合成凭据、HTTP 拦截器和内存流，不发送真实模型请求。无效用量用例可能触发 SDK 的用量提取警告，应结合对应断言判断，不能将缺失或非法用量当作零费用。

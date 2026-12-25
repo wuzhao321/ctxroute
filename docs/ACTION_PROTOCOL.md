@@ -18,6 +18,8 @@ A1–A5 使用单个 JSON 对象表达动作。动作定义与严格解析位于
 
 `bash` 要求非空字符串命令且不含空字符。`recall` 由 `context.recall_enabled` 独立控制，使用字符偏移，要求 `0 <= start < end`；未提供此字段的历史配置沿用“摘要或截断时启用”的语义。新主实验臂统一工具可用性。`submit` 结束动作循环，由编排器相对任务的固定 `base_commit` 导出补丁，不表示补丁已经正确。最后成功观察到的补丁单独保存，最终导出失败时不能将它冒充最终预测。
 
+启用 `progress.task_output_verification` 时，还可提交 `verify_output` 动作，包含公开题面引文、目标描述、`setup`、`observe` 与 `expect`。字段规则、基线执行及提交条件见 [公开输出验证](PROGRESS_CONTROL.md#从公开题面验证最终输出)。该动作的静态校验通过不等同于沙箱验证已运行。
+
 每个动作可以附加 `remember` 数组，引用较早步骤的可见工具输出。引用格式与校验见 [STRUCTURED_MEMORY](STRUCTURED_MEMORY.md)。除此以外，缺失字段、额外字段、不可用工具及错误类型均拒绝接受，不做隐式类型转换。
 
 ## 模型输出模式

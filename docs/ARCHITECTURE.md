@@ -41,7 +41,7 @@ flowchart TD
 | [`evalkit/`](../src/ctxroute/evalkit/) | 任务划分、计划、调度、离线回放准备、预测交接与统计 |
 | [`configs/`](../configs/) | 实验臂、消融、运行时、沙箱和预算配置 |
 
-执行策略进一步分为三组：`verification.py` 与 `progress.py` 记录检查范围、退出码和 diff；`public_tests.py`、`target_contract.py` 与 `repair_policy.py` 处理可选公开测试选择、目标基线和提交条件；`source_decision.py`、`efficiency.py` 与 `repair_evidence.py` 提供基于已有观察的动作指引。任务专属公开脚手架在 `public_behavior.py` 注册，只覆盖已支持的任务。
+执行策略进一步分为三组：`verification.py` 与 `progress.py` 记录检查范围、退出码和 diff；`public_tests.py`、`target_contract.py` 与 `repair_policy.py` 处理可选公开测试选择、目标基线和提交条件；`source_decision.py`、`efficiency.py` 与 `repair_evidence.py` 提供基于已有观察的动作指引。任务专属公开脚手架在 `public_behavior.py` 注册，只覆盖已支持的任务。 可选的题面输出验证由 `assertion_checkpoint.py`、`output_validation.py` 和 `task_output.py` 管理，执行前使用 `probe_preflight.py` 与输出表达式检查；`source_search.py` 记录搜索范围与重复请求。静态检查不是断言执行结果或官方判分。
 
 可选策略由实验臂的 `progress` 开关启用。验证记录区分测试已执行的结果和运行器缺失、收集错误等未执行状态。正常提交、公开测试结果和独立官方判分各有独立记录。配置依赖与停止条件见 [PROGRESS_CONTROL](PROGRESS_CONTROL.md)。
 

@@ -103,6 +103,8 @@ class ProgressConfig:
     efficiency_strategy: bool = False
     evidence_action_strategy: bool = False
     failure_recovery_strategy: bool = False
+    task_output_verification: bool = False
+    detect_edit_cycles: bool = False
 
     def __post_init__(self) -> None:
         values = (
@@ -122,6 +124,10 @@ class ProgressConfig:
             raise ValueError("Repeat warning must precede blocking")
         if type(self.first_edit_checkpoint) is not bool:
             raise ValueError("First edit checkpoint must be boolean")
+        if type(self.task_output_verification) is not bool:
+            raise ValueError("Task output verification must be boolean")
+        if type(self.detect_edit_cycles) is not bool:
+            raise ValueError("Edit cycle detection must be boolean")
         if type(self.post_edit_checkpoint) is not bool:
             raise ValueError("Post edit checkpoint must be boolean")
         if type(self.regression_strategy) is not bool:

@@ -161,7 +161,12 @@ class ContextManager:
                 payload.pop("remember", None)
                 label = (
                     "REJECTED ACTION"
-                    if step.error in {"repeated_action_blocked", "invocation_replay_blocked"}
+                    if step.error
+                    in {
+                        "repeated_action_blocked",
+                        "invocation_replay_blocked",
+                        "output_assertion_required",
+                    }
                     else "EXECUTED ACTION"
                 )
                 blocks.append(
@@ -176,9 +181,14 @@ class ContextManager:
                 )
             )
         guidance = str(self.progress.get("next_action", "Choose the next useful action."))
+        assertion_due = self.progress.get("next_priority") in {
+            "write_output_assertion",
+            "correct_output_assertion",
+        }
         if (
             recent
             and recent[-1].error == "format_error"
+            and not assertion_due
             and self.progress.get("next_priority") != "recover_action_format"
         ):
             guidance = (
@@ -191,10 +201,14 @@ class ContextManager:
         blocks.append(
             "NEXT ACTION (orchestrator guidance)\n"
             + guidance
-            + "\nOUTPUT CONTRACT: one object matching the execution protocol. Examples:\n"
-            + json.dumps(Action("bash", command="pwd").payload())
-            + "\n"
-            + json.dumps(Action("submit").payload())
+            + (
+                ""
+                if assertion_due
+                else "\nOUTPUT CONTRACT: one object matching the execution protocol. Examples:\n"
+                + json.dumps(Action("bash", command="pwd").payload())
+                + "\n"
+                + json.dumps(Action("submit").payload())
+            )
             + "\nChoose ONE action. The first character is { and the final character is }."
         )
         if self.efficient_actions:

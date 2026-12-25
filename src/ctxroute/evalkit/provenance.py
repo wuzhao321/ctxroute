@@ -28,7 +28,11 @@ def controlled_variables(
 ) -> dict[str, Any]:
     if native_config is None:
         prompts = {"action": action_prompt(cfg), "compression": SUMMARY_PROMPT}
-        protocol = "json_action_v2"
+        protocol = (
+            "json_action_v2+verify_output_v7"
+            if cfg.progress.task_output_verification
+            else "json_action_v2"
+        )
     else:
         prompts = {"agent": native_config["agent"], "model": native_config["model"]}
         protocol = "native_text_action"

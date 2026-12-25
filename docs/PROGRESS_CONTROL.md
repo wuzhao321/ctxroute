@@ -12,9 +12,18 @@
 | `final_step_warning` | 10 | 剩余动作达到阈值时提示优先编辑、验证和提交 |
 | `edit_prompt_after` | 6 | 执行达到指定命令数仍无补丁时，提示形成最小实现修改 |
 
-默认设置允许最多三次相同命令与结果组合。后续同一命令会被拦截，反馈引用最近一次实际执行的步骤及退出码，并标明本次提案未执行和剩余拦截次数。连续两次被拦截时停止。模型请求已发生，因此被拦截的动作仍计入步数与预算。新动作可继续执行，观察签名变化时重置连续计数。
+常规命令默认允许最多三次相同命令与结果组合。后续同一命令会被拦截，反馈引用最近一次实际执行的步骤及退出码，并标明本次提案未执行和剩余拦截次数。连续两次被拦截时停止。模型请求已发生，因此被拦截的动作仍计入步数与预算。新动作可继续执行，观察签名变化时重置连续计数。
 
-检测仅比较命令、输出、退出码和补丁的连续签名，不推断任务是否成功，也不能识别所有循环。它可能限制有意轮询，应作为可记录的实验控制条件。
+只读源码检索另有一项检查。[source_search.py](../src/ctxroute/orchestrator/source_search.py) 对简单的 `rg`、`grep` 和 `git grep` 比较字面参数，对有限的 Python 文件读取与打印脚本比较解释器和抽象语法树。检索成功或 grep 类工具明确返回无匹配后，重复搜索会在派发前被拒绝。空行、注释或等价引号不会让同一次搜索重新执行。变更关键词、文件或选项后可以继续。直接用 `cat`、`head`、`tail` 和简单 `sed -n` 查看源码时，仍允许按 `repeat_block_after` 的次数重读。
+
+在连续只读操作中，穿插其他检索不会清除已有记录。补丁变化、未能识别为只读的命令、超时、输出超限或执行异常会清空这段历史。自动复测不采用检索去重。原命令按原样保留，归一化仅用于匹配。该逻辑不授予执行权限，也不将 Python 脚本改判为安全命令。可在轨迹中用 `search_sha256` 关联已执行的检索和被拦截的提案，`duplicate_search_of_step` 给出对应的实际执行步骤。被拒绝的提案仍受连续拦截上限约束。
+
+常规命令的连续重复检测只比较相邻结果。可单独开启 `progress.detect_edit_cycles` 检测反复失败的交替编辑。它与端到端验证分别配置，做配对实验时两组应采用相同的循环设置。
+
+- 最近四次修改补丁的动作形成 A、B、A、B，A 和 B 的命令不同。两轮对应命令、完整输出哈希、退出码、修改前后补丁哈希及自动复测记录必须逐项相同，且至少一个命令或复测失败。
+- 自动复测归入上一次编辑，照常执行。手动执行新的诊断、复测改变补丁或两轮证据不同都会打断匹配。连续成功的编辑和交替读取源码不触发此规则。
+- 命中后，`break_edit_cycle` 说明相关步骤。仅当再次提出相同的 A 命令时，才在执行前按 `repeated_action_blocked` 拦截，并记录 `edit_cycle_steps`。新诊断或其他修复仍可执行。连续拦截沿用 `max_blocked_repeats`。
+- 比较的是可观测的执行记录，不能判断不同命令是否语义等价，也不能证明工作树之外的环境未变化。
 
 ## 运行状态
 
@@ -102,6 +111,126 @@ trace 保存 `command_class`、`command_classifier_version`、`progress` 和 `ex
 
 分析优先使用执行时记录的分类；缺少分类字段的旧轨迹采用分析版本的回退逻辑。复现历史分析应使用对应源码版本。改变提示、停止规则或分类器后应冻结新计划，以保留比较条件。
 
+## 从公开题面验证最终输出
+
+`progress.task_output_verification` 默认关闭。[A2-end-to-end.yaml](../configs/variants/A2-end-to-end.yaml) 启用该选项、交替编辑检测及编辑前后的检查点。Agent 只能根据原始 `problem_statement` 和任务仓库中可见的材料设计检查。检查通过已有沙箱执行，官方补丁、隐藏测试、判分脚本和判分反馈均不作为输入。
+
+### 观察到写断言的转换
+
+| 下一步优先级 | 触发依据 | 允许的推进方式 |
+|---|---|---|
+| `identify_output` | 尚未确定公开输出 | 查看仓库、复现问题，或直接交付 `verify_output` |
+| `write_output_assertion` | 成功打印题面调用的候选结果、连续观察达到 `repeat_warn_after`、探索达到 `edit_prompt_after` 步 | 说明缺陷和要保持的结果，提交引文、公开输入、观察表达式和布尔断言 |
+| `correct_output_assertion` | 提案有缺陷、基线原本就通过或检查未实际完成 | 按末尾提示补交有问题的字段，保留正确引文。不能将导入错误当作复现 |
+| `missing_baseline` | 建立失败基线之前已有补丁 | 只撤回自己的提前改动，恢复原始代码后再检查 |
+| `make_first_edit`、`repair_output` | 基线已失败，或实现修改后同一断言仍失败 | 继续修正实现，保留已固定的检查。启用目标测试策略时先满足其要求 |
+
+提前转换只检查常见 Python `-c` 和 here-document 中 `print` 或 `pprint` 直接包含的题面调用。题面有明确代码生成函数时优先检查该函数。语法命中只提供提示，不证明具体分支确实执行、输出完整或缺陷已经复现。其他形式靠步数和重复阈值收敛。仅有打印内容不能获得验证通过的记录。
+
+进入断言阶段后，最多允许一次补充检查。可在 bash 第一行用 `# question: <具体缺口>` 写出问题，下一行执行可识别的只读查询，或在已开启回查时用一次 `recall`。读取分类只用于进度控制，沙箱和补丁核对仍然生效。其他普通动作在执行前记为 `output_assertion_required`，本阶段累计达到 `max_blocked_repeats` 次时以 `stagnation` 结束。基线实际尝试达到 `repair_diagnostic_limit` 次仍无有效失败时，以 `incomplete_validation` 结束。格式、超时、输出和费用限制继续生效。检查点的触发步骤、原因、补充检查步骤和拦截数保存在 `task_output.assertion_checkpoint`。
+
+### 公开检查与提交
+
+开启端到端验证后（协议 `verify_output_v7`），提示中的原始题面逐行标记为 `L1 | ...`、`L2 | ...`。标签只用于定位。提交检查时任选一种引文方式。
+
+- `"quote_lines":[3,5]` 选择第 3 至 5 行，首尾都包含。单行使用 `[3,3]`。空行计入行号，末尾的换行符不会产生额外一行。行号必须是范围内的整数，所选范围须包含非空白原文。
+- `"quote":"..."` 选择题面中的连续原文，不含行号标签。匹配时只将 CRLF、CR 归一化为 LF，保留标点、空格、大小写和 Markdown。缺少反引号时，如果能定位到唯一一行，反馈会建议对应行号，仍须显式重提检查。
+
+两种方式得到的相同文本使用相同的检查指纹。题面指纹始终根据未加行号、未归一化的原文计算。关闭验证选项时不添加行号。
+
+修改文件前，Agent 先说明用户最终收到什么（`output`）、要消除的错误（`defect`）和修复后必须保持的计算结果（`expected_result`）。三个字段都要填入针对本题的描述。不能把错误现象原样当成正确结果。例如，若公开问题为 “CSV export must preserve quoted commas”，可以检验导出的 CSV 能否还原原始字段。
+
+```json
+{
+  "tool": "verify_output",
+  "quote": "CSV export must preserve quoted commas",
+  "output": "The exported CSV record.",
+  "defect": "A comma inside the first field splits it into extra fields.",
+  "expected_result": "Parsing the record recovers the two original field values.",
+  "setup": "import csv, io\nfrom report import export\nrows = [['a,b', 'c']]",
+  "observe": "export(rows)",
+  "expect": "list(csv.reader(io.StringIO(actual))) == rows"
+}
+```
+
+| 字段 | 沙箱执行方式 | 验收要求 |
+|---|---|---|
+| `setup` | 先执行 Python 语句 | 准备公开输入、独立参考值和辅助函数。最终输出留到观察阶段生成。 |
+| `observe` | 执行单个表达式，结果赋给 `actual` | 直接调用公开输出函数，或调用 `setup` 中定义的辅助函数。应产生用户可见的完整结果。 |
+| `expect` | 执行单个布尔表达式 | 读取 `actual`，检查错误消失并与独立结果比较。导入、函数定义、赋值和循环放在 `setup`，避免在这里写 `assert` 语句。 |
+
+如果 `expect` 混入分号或换行分隔的赋值，运行器只尝试归一两种简单写法。可以用新名称引用 `actual`，也可以把一次读取 `actual` 的函数调用赋给新名称，并在第一项等值比较的左侧仅使用一次。两种写法可以组合。例如 `s = actual; v = compute(s); v == expected` 会归一为 `compute(actual) == expected`。归一后重新检查名称、最终结果依赖和无效条件，随后才生成命令。覆盖已有名称、重复使用计算结果、把计算移过短路条件、使用赋值表达式或插入额外语句都会被拒绝。原始响应留在 `model_response`，已接受提案的改写记录在 `task_output.expect_normalized`。
+
+有明确的 `ccode`、`fcode`、`cxxcode` 或 `codegen` 调用时，编排器从 `observe` 沿着按名称调用的顶层辅助函数查找生成函数，支持多层调用。仅在 `setup` 中预先生成、导入或定义未调用的函数不能满足要求。对于其他问题，只有一个可识别的公开函数时校验该函数名，多个候选时由 Agent 选择最终调用。运行时必须真的调用输出函数、读取 `actual` 并执行正向结果比较。失败基线和修复后的判定都需要比较证据。若提前返回、布尔短路或空迭代跳过比较，运行器记录 `not_run`，要求修正验证程序。
+
+对于生成的代码，需包括最终赋值，并用具体输入验证这些赋值计算出的值。例如，可在 `setup` 定义计算函数，在 `expect` 中写 `compute(actual, inputs) == expected and no_redundant_copy(actual)`。应根据题意和公开输入独立计算 `expected`。只比较临时变量、文本或非空状态不能验证计算。校验器会识别题面中明确标为当前输出的文本被直接用作期望常量的情况。负向对照和题面给出的正确样例仍可用。这项检查只能匹配有限的文本和语法形式，无法推断任意函数或自然语言的语义。
+
+数值比较应放在缺陷检查前，求值器要能解析修复前后的输出。生成代码的比较会在沙箱核对两侧数值、非空集合和形状，拒绝缺失值、纯文本、布尔结果或形状不符的解析结果。对带字面量 `assign_to` 的 C 风格数组赋值，还会检查比较的数值数量能否覆盖输出中不同的目标下标。数量足够不能证明逐项映射或参考公式正确，动态目标、任意语言和自定义解析器无法全部静态判定。
+
+`output_evidence.result_compared` 表示运行器是否记录了比较完成标记。生成代码必须同时具有与检查指纹一致的比较标记、最终判定和匹配的退出码。只有 `FAIL` 字样不能建立失败基线。
+
+### 冗余复制的判定
+
+对生成代码的问题，只有题面明确抱怨冗余复制，且在已观察输出中能找到从零开始、下标完整对应的多元素复制样例，才会启用结构检查。运行器从样例提取元素数量 `copy_widths`，并在沙箱里跟踪实际赋值的来源。检查会跟踪简单标量转存，按最后一次写入计算，排除字面量 `assign_to` 指定的最终输出。临时数组换名仍能识别，同名变量用于计算、仅取部分元素或改变下标顺序都不会单独构成整份复制。
+
+对于顶层 `and` 中形如 `'temp[' not in actual` 的判断，若名称对应题面中的副本，运行器会用同一项结构检查替换，保留其他条件和短路顺序。`name_guards_replaced` 记录替换数量。即使只写了数值比较，命中上述题面条件时仍须通过复制检查。`output_evidence.copy_check` 记录 `COPIES` 或 `COPY_FREE`，缺少所需标记或无法解析最终下标时为 `not_run`，不能建立失败基线或批准提交。检测范围限于具体数字下标的简单赋值，无法覆盖任意循环、指针、复杂别名或用户自定义辅助函数内的名称判断。
+
+### 执行前检查
+
+校验器只解析模型提供的 Python 文本，不在宿主机导入其中的模块或执行表达式。合并草稿后，校验器会一起报告可以确定的缺陷。
+
+| 缺陷 | 触发条件及修正方向 |
+| --- | --- |
+| `defect`、`expected_result`、`output` | 题面明确指出复制冗余时，若提案把问题理解成只改下标格式、保留副本或只输出临时项，应重写对应字段。通过的引文可继续使用。 |
+| `goal` | 断言要求出现题面指出应消除的复制。修正正向条件或其直接调用的辅助函数。负向对照可以保留。 |
+| `parser` | 声明了数组或矩阵参考值，但求值器仅按精确的标量目标名赋值。按实际下标收集全部元素，组装为参考值的形状。 |
+| `undefined` | 按 `setup`、`observe`、`expect` 汇总未定义名称。应在 `setup` 补齐定义或导入，也可以改用已有名称。检查考虑 Python 内置名称、导入别名、函数参数、闭包和推导式作用域，只有 `expect` 可以直接读取运行器的 `actual`。 |
+| `constant_check` | 某个判断恒真。例如辅助函数直接返回 `True`，即使另一个条件能核对数值也会被拒绝。应让判断随观察到的缺陷变化。 |
+| `final_output` | 生成代码时发现可达的 `cse` 调用解包了两项结果，却未使用第二项。应生成最终表达式的赋值并验证计算值。 |
+| `result` | 缺少与实际输出有关的正向比较，或可判断辅助函数只返回常量、原始产物等。若消费函数返回变量字典而参考值是矩阵，应先提取并组装最终结果。 |
+| `duplicate_probe` | 当前草稿与本任务中未能建立失败基线的检查具有相同的代码结构。反馈指出先前步骤及拒绝原因。 |
+
+名称检查不解析星号导入的导出集合，也不推断动态绑定或所有分支的执行顺序。结果检查只跟踪部分赋值和本地函数返回值。静态通过后仍须在任务沙箱中实际运行。
+
+### 修正时保留通过的字段
+
+`validation_kind` 区分动作格式错误 `action_format` 和断言缺陷 `output_assertion`。编排器将全部可独立判断的问题写入 `traces.jsonl` 的 `output_issues`，包括 `quote`、`defect`、`expected_result`、`producer`、`actual`、`result` 和误用错误输出的 `reported_output`。被拒的提案不会执行，也不会建立失败基线。
+
+`format_attempts` 限制连续没有进展的次数。首个错误计一次。在同一轮连续拒绝中，保留所有此前通过的字段，且缺陷集合严格缩小，或增加通过的字段且缺陷数量未增加，才算超过之前最好的草稿。`correction_progress` 标记有效纠错，`format_failures` 随之清零。普通格式错误、重复无效代码、只更换缺陷类别和回退后重交旧草稿都会继续计数。合法动作结束本轮计数。所有提案仍受原有步数、时间和费用限制。
+
+同一任务内，`correct_output_assertion` 只请求缺失或无效的字段。例如，上面的 CSV 检查若仅 `expect` 写成语句，下一轮只需提交以下动作。
+
+```json
+{"tool":"verify_output","expect":"list(csv.reader(io.StringIO(actual))) == rows"}
+```
+
+`task_output.retained_fields` 列出已通过校验的字段。重试时自动沿用引文、原行号和通过校验的描述。模型改写这些字段时，`ignored_replacements` 记录被忽略的键，`reused_fields` 记录实际复用的字段。省略的合格代码字段会一同保留，允许显式更新相互依赖的代码。每次合并后重新校验完整提案。检查执行过但基线原本就通过或发生运行错误时，需要重新提交三个代码字段。任何草稿字段都不能单独作为执行证据。
+
+`task_output.code_sha256` 根据合并后的三个代码字段的 Python 抽象语法树计算，使用归一后的表达式和替换后的复制条件。空行、注释、等价引号和多余括号不改变此值。字符串内容、输入或计算逻辑变化会产生不同的值。它只用于识别本任务内的重复基线提案，不能证明任意两段程序在逻辑上等价。只修正引文或说明且原代码已通过静态检查时，仍可使用同一份代码。
+
+重复提案会标记 `duplicate_of_step`，不下发命令，不增加执行证据，仍受原提案次数限制。已固定的检查继续使用包含归一后字段和适用复制规则的 `probe_sha256` 绑定证据，源码变化后的自动复测不受去重影响。
+
+1. 原始工作树无改动、断言实际执行并返回 `False` 后，编排器固定这份检查。原本就通过、执行异常、超时、输出超限或检查改变补丁均不能建立失败基线。启用首次编辑检查点时，未复现前不开始计算剩余的未编辑命令次数。
+2. 出现包含 Python 实现改动的新 diff 后，编排器自动重跑同一检查，占用原有步数和执行时间。测试文件单独变化不能充当实现修复。失败后，Agent 依据输出修正实现，不能改写已固定的断言。
+3. 提交时，当前 diff 必须有通过记录，已记录的其他测试失败和未执行项也须解决。若同时启用了公开回归策略，还须通过该策略的验证。导出补丁时再次核对 SHA-256，内容变化会使本次提交以 `incomplete_validation` 结束。
+
+在 `traces.jsonl` 中按 `verification_category=task_output` 查找基线和修复后检查。`state.json` 的 `task_output` 保存题面指纹、题面引文、所选行号、未修正的缺陷类别、输出目标、检查指纹、每次执行结果及 `export_verified`。这些记录只说明模型设计的公开示例是否通过。结构检查不能证明断言涵盖了所有语义，官方判分仍由独立环境完成。
+
+### 离线回放
+
+使用 [replay_validation.py](../scripts/replay_validation.py) 读取本地归档的公开任务、运行配置、动作及观察。`RUN_DIR` 指向单条已归档运行，`STEP` 是要核对的最后一步（正整数）。以下命令仅示范接口，不引用或提供具体运行记录。
+
+```sh
+.venv/bin/python scripts/replay_validation.py "$RUN_DIR" --through "$STEP"
+.venv/bin/python scripts/replay_validation.py "$RUN_DIR" --through "$STEP" \
+  --detect-cycles --expect-block repeated_action_blocked
+.venv/bin/python scripts/replay_validation.py "$RUN_DIR" --through "$STEP" --expect-ready
+```
+
+使用 `--expect-block` 核对指定拒绝原因；使用可重复的 `--expect-issues CODE,CODE` 按拒绝顺序核对缺陷集合。只有归档末步原先因断言缺陷被拒绝、此前各步执行决策完全一致，而且末步通过新静态校验时，才能使用 `--expect-ready` 预览基线命令。`proposal_preview` 记录命令指纹和改写信息；没有对应观察时验证保持 `not_run`。字段复用情况和反馈是否进入下一次请求也会记录。
+
+脚本校验归档清单、观察哈希和动作顺序，以保存的响应及工具结果驱动 Engine，不执行历史命令、不连接模型、不读取独立评测材料。回放只能检查给定响应前缀的控制行为，不能预测新提示下模型的动作、实际验证结果、费用或修复成功率。所需归档及回放输出均应保存在忽略的本地目录。
+
 ## 可选的公开回归选择与修正策略
 
 `progress.regression_strategy` 默认关闭，现有 Checkpoint 的提示和决策保持不变。开启后，编排器在每次 diff 改变时，在任务容器内静态读取基线公开 Python 源码、当前改动和公开测试；不导入或执行待测仓库来构建调用关系，不读取官方判分字段。依据变更函数、直接调用及有限层调用者选择已有公开测试，把新增测试函数单列为目标测试。类构造仅关联构造方法，不假定调用所有方法。静态选择不能证明全部行为覆盖；无法形成有界选择、变更文件语法不明或修改已有测试函数时，不能获得提交资格。
@@ -157,6 +286,8 @@ trace 保存 `command_class`、`command_classifier_version`、`progress` 和 `ex
 | `progress` 开关 | 配置依赖 |
 |---|---|
 | `first_edit_checkpoint`、`post_edit_checkpoint`、`regression_strategy` | 可分别配置，作用范围见对应章节 |
+| `detect_edit_cycles` | 可独立启用，默认关闭 |
+| `task_output_verification` | 可独立启用，与现有回归条件共同生效 |
 | `target_action_strategy` | 需要 `regression_strategy` |
 | `delivery_behavior_strategy`、`source_edit_strategy` | 需要 `target_action_strategy` |
 | `efficiency_strategy`、`evidence_action_strategy`、`failure_recovery_strategy` | 需要 `source_edit_strategy` |
